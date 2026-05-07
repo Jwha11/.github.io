@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>TCC Curve Digitizer</title>
+<link href="https://fonts.googleapis.com/css2?family=Oxanium:wght@400;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet"/>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#0A0E14;overflow:hidden;font-family:'JetBrains Mono','SF Mono','Consolas',monospace;color:#E0E0E0}
+::-webkit-scrollbar{width:6px}
+::-webkit-scrollbar-track{background:rgba(255,255,255,.03)}
+::-webkit-scrollbar-thumb{background:rgba(255,255,255,.12);border-radius:3px}
+input[type=number]::-webkit-inner-spin-button{opacity:.4}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script>
+const{useState,useRef,useEffect,useCallback,createElement:h}=React;
+
+const STEPS=["UPLOAD","CALIBRATE","TRACE","EXPORT"];
+const STEP_DESC=["Upload a photo or scan of a TCC curve from a device manual","Set reference points to calibrate the log-log axes","Click along the curve to capture data points","Preview your digitized curve and export"];
+const CAL_LABELS=["X\u2081 \u2014 Low Current (A)","X\u2082 \u2014 High Current (A)","Y\u2081 \u2014 Low Time (s)","Y\u2082 \u2014 High Time (s)"];
+const CAL_COLORS=["#E84C3D","#F39C12","#2ECC71","#3498DB"];
+const CAL_SHORT=["X\u2081 (low current)","X\u2082 (high current)","Y\u2081 (low time)","Y\u2082 (high time)"];
+
+function catmullRom(points,numOut){
+if(numOut===undefined)numOut=200;
+if(points.length<2)return points;
+var sorted=points.slice().sort(function(a,b){return a.current-b.current});
+if(sorted.length===2){var out=[];for(var i=0;i<=numOut;i++){var t=i/numOut;out.push({current:Math.pow(10,Math.log10(sorted[0].current)*(1-t)+Math.log10(sorted[1].current)*t),time:Math.pow(10,Math.log10(sorted[0].time)*(1-t)+Math.log10(sorted[1].time)*t)})}return out}
+var lp=sorted.map(function(p){return{x:Math.log10(p.current),y:Math.log10(p.time)}});
+var out=[];
+for(var i=0;i<lp.length-1;i++){
+var p0=lp[Math.max(0,i-1)],p1=lp[i],p2=lp[i+1],p3=lp[Math.min(lp.length-1,i+2)];
+var segs=Math.max(10,Math.round(numOut/(lp.length-1)));
+for(var j=0;j<segs;j++){var t=j/segs,t2=t*t,t3=t2*t;
+var x=.5*((2*p1.x)+(-p0.x+p2.x)*t+(2*p0.x-5*p1.x+4*p2.x-p3.x)*t2+(-p0.x+3*p1.x-3*p2.x+p3.x)*t3);
+var y=.5*((2*p1.y)+(-p0.y+p2.y)*t+(2*p0.y-5*p1.y+4*p2.y-p3.y)*t2+(-p0.y+3*p1.y-3*p2.y+p3.y)*t3);
+out.push({current:Math.pow(10,x),time:Math.pow(10,y)})}}
+out.push({current:sorted[sorted.length-1].current,time:sorted[sorted.length-1].time});
+return out;
+}
+
+// ─── Image Workspace ─────────────────────────────────────────
+function ImageWorkspace(props){
+var image=props.image,step=props.step,calPoints=props.calPoints,setCalPoints=props.setCalPoints,
+tracePoints=props.tracePoints,setTracePoints=props.setTracePoints;
+var containerRef=useRef(null);
+var dims_=useState({w:600,h:500}),dims=dims_[0],setDims=dims_[1];
+var imgD_=useState({w:0,h:0,scale:1,ox:0,oy:0}),imgD=imgD_[0],setImgD=imgD_[1];
+var imgRef=useRef(null);
+
+useEffect(function(){
+var obs=new ResizeObserver(function(entries){for(var e of entries)setDims({w:e.contentRect.width,h:e.contentRect.height})});
+if(containerRef.current)obs.observe(containerRef.current);return function(){obs.disconnect()};
+},[]);
+
+useEffect(function(){
+if(!image)return;var img=new Image();
+img.onload=function(){imgRef.current=img;
+var scale=Math.min((dims.w-20)/img.width,(dims.h-20)/img.height);
+setImgD({w:img.width,h:img.height,scale:scale,ox:(dims.w-img.width*scale)/2,oy:(dims.h-img.height*scale)/2})};
+img.src=image;
+},[image,dims]);
+
+function handleClick(e){
+var rect=containerRef.current.getBoundingClientRect();
+var px=(e.clientX-rect.left-imgD.ox)/imgD.scale;
+var py=(e.clientY-rect.top-imgD.oy)/imgD.scale;
+if(px<0||py<0||px>imgD.w||py>imgD.h)return;
+if(step===1&&calPoints.length<4)setCalPoints(calPoints.concat([{px:px,py:py}]));
+else if(step===2)setTracePoints(tracePoints.concat([{px:px,py:py}]));
+}
+
+var children=[];
+
+// Image
+if(image)children.push(h("img",{key:"img",src:image,alt:"TCC",style:{position:"absolute",left:imgD.ox,top:imgD.oy,width:imgD.w*imgD.scale,height:imgD.h*imgD.scale,opacity:.85,pointerEvents:"none"}}));
+
+// Cal points
+calPoints.forEach(function(p,i){
+children.push(h("div",{key:"cal"+i,style:{position:"absolute",left:p.px*imgD.scale+imgD.ox-8,top:p.py*imgD.scale+imgD.oy-8,width:16,height:16,borderRadius:"50%",border:"2px solid "+CAL_COLORS[i],background:CAL_COLORS[i]+"33",pointerEvents:"none"}},
+h("div",{style:{position:"absolute",top:-20,left:"50%",transform:"translateX(-50%)",fontSize:9,color:CAL_COLORS[i],whiteSpace:"nowrap",fontWeight:700,background:"rgba(10,14,20,.85)",padding:"1px 5px",borderRadius:3}},CAL_SHORT[i])));
+});
+
+// Trace points
+tracePoints.forEach(function(p,i){
+children.push(h("div",{key:"tr"+i,onClick:function(e){e.stopPropagation();setTracePoints(tracePoints.filter(function(_,idx){return idx!==i}))},
+style:{position:"absolute",left:p.px*imgD.scale+imgD.ox-5,top:p.py*imgD.scale+imgD.oy-5,width:10,height:10,borderRadius:"50%",background:"#E84C3D",border:"2px solid #fff",cursor:"pointer",zIndex:10},title:"Click to remove"}));
+});
+
+// Trace line
+if(step===2&&tracePoints.length>=2){
+children.push(h("svg",{key:"line",style:{position:"absolute",top:0,left:0,width:"100%",height:"100%",pointerEvents:"none"}},
+h("polyline",{points:tracePoints.map(function(p){return(p.px*imgD.scale+imgD.ox)+","+(p.py*imgD.scale+imgD.oy)}).join(" "),
+fill:"none",stroke:"rgba(232,76,61,.5)",strokeWidth:"1.5",strokeDasharray:"4,3"})));
+}
+
+// Empty state
+if(!image){
+children.push(h("div",{key:"empty",style:{position:"absolute",top:"50%",left:"50%",transform:"translate(-50%,-50%)",textAlign:"center"}},
+h("svg",{width:"64",height:"64",viewBox:"0 0 64 64",fill:"none",style:{marginBottom:16,opacity:.3},dangerouslySetInnerHTML:{__html:'<rect x="8" y="12" width="48" height="40" rx="3" stroke="#E84C3D" stroke-width="2"/><path d="M8 40 L24 28 L36 36 L48 24 L56 30" stroke="#F39C12" stroke-width="1.5" fill="none"/><circle cx="44" cy="20" r="4" stroke="#3498DB" stroke-width="1.5"/>'}}),
+h("p",{style:{color:"rgba(255,255,255,.3)",fontSize:13}},"Upload a TCC curve image to begin")));
+}
+
+// Instruction badge
+if(image&&step===1)children.push(h("div",{key:"inst",style:SS.badge},"Click to place calibration point "+(calPoints.length+1)+" of 4: "+CAL_SHORT[Math.min(calPoints.length,3)]));
+if(image&&step===2)children.push(h("div",{key:"inst",style:SS.badge},"Click along the curve to place points ("+tracePoints.length+" placed) \u00B7 Click a point to remove it"));
+
+return h("div",{ref:containerRef,style:SS.workspace,onClick:handleClick},children);
+}
+
+// ─── Preview Chart ───────────────────────────────────────────
+function PreviewChart(props){
+var dataPoints=props.dataPoints,curveName=props.curveName;
+var canvasRef=useRef(null),containerRef=useRef(null);
+var d_=useState({w:600,h:500}),dims=d_[0],setDims=d_[1];
+var pad={top:40,right:30,bottom:55,left:65};
+var LI0=-1,LI1=5,LT0=-3,LT1=4;
+
+useEffect(function(){
+var obs=new ResizeObserver(function(entries){for(var e of entries)setDims({w:e.contentRect.width,h:Math.max(400,e.contentRect.height)})});
+if(containerRef.current)obs.observe(containerRef.current);return function(){obs.disconnect()};
+},[]);
+
+useEffect(function(){
+var c=canvasRef.current;if(!c)return;var ctx=c.getContext("2d");
+var dpr=window.devicePixelRatio||1;c.width=dims.w*dpr;c.height=dims.h*dpr;ctx.scale(dpr,dpr);
+ctx.fillStyle="#0A0E14";ctx.fillRect(0,0,dims.w,dims.h);
+function mx(v){return pad.left+((Math.log10(v)-LI0)/(LI1-LI0))*(dims.w-pad.left-pad.right)}
+function my(v){return pad.top+((LT1-Math.log10(v))/(LT1-LT0))*(dims.h-pad.top-pad.bottom)}
+
+for(var exp=LI0;exp<=LI1;exp++){for(var m=1;m<=9;m++){var v=Math.pow(10,exp)*m,x=mx(v);if(x<pad.left||x>dims.w-pad.right)continue;ctx.strokeStyle=m===1?"rgba(255,255,255,.12)":"rgba(255,255,255,.04)";ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(x,pad.top);ctx.lineTo(x,dims.h-pad.bottom);ctx.stroke()}}
+for(var exp=LT0;exp<=LT1;exp++){for(var m=1;m<=9;m++){var v=Math.pow(10,exp)*m,y=my(v);if(y<pad.top||y>dims.h-pad.bottom)continue;ctx.strokeStyle=m===1?"rgba(255,255,255,.12)":"rgba(255,255,255,.04)";ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(pad.left,y);ctx.lineTo(dims.w-pad.right,y);ctx.stroke()}}
+
+ctx.fillStyle="rgba(255,255,255,.5)";ctx.font="11px 'JetBrains Mono',monospace";ctx.textAlign="center";
+[.1,1,10,100,1e3,1e4,1e5].forEach(function(v){ctx.fillText(v>=1e3?(v/1e3)+"k":String(v),mx(v),dims.h-pad.bottom+20)});
+ctx.textAlign="right";
+[.001,.01,.1,1,10,100,1e3,1e4].forEach(function(v){ctx.fillText(v>=1e3?(v/1e3)+"k":String(v),pad.left-10,my(v)+4)});
+
+ctx.save();ctx.fillStyle="rgba(255,255,255,.35)";ctx.font="bold 11px 'JetBrains Mono',monospace";ctx.textAlign="center";
+ctx.fillText("CURRENT (A)",pad.left+(dims.w-pad.left-pad.right)/2,dims.h-8);
+ctx.translate(14,pad.top+(dims.h-pad.top-pad.bottom)/2);ctx.rotate(-Math.PI/2);ctx.fillText("TIME (S)",0,0);ctx.restore();
+ctx.strokeStyle="rgba(255,255,255,.15)";ctx.lineWidth=1;ctx.strokeRect(pad.left,pad.top,dims.w-pad.left-pad.right,dims.h-pad.top-pad.bottom);
+
+if(dataPoints.length<2)return;
+var smooth=catmullRom(dataPoints,300);
+ctx.strokeStyle="#E84C3D";ctx.lineWidth=2.5;ctx.shadowColor="#E84C3D";ctx.shadowBlur=8;ctx.beginPath();var started=false;
+smooth.forEach(function(p){var x=mx(p.current),y=my(p.time);if(x<pad.left||x>dims.w-pad.right||y<pad.top||y>dims.h-pad.bottom)return;if(!started){ctx.moveTo(x,y);started=true}else ctx.lineTo(x,y)});
+ctx.stroke();ctx.shadowBlur=0;
+
+dataPoints.forEach(function(p){var x=mx(p.current),y=my(p.time);if(x<pad.left||x>dims.w-pad.right||y<pad.top||y>dims.h-pad.bottom)return;
+ctx.fillStyle="#fff";ctx.beginPath();ctx.arc(x,y,4,0,Math.PI*2);ctx.fill();ctx.fillStyle="#E84C3D";ctx.beginPath();ctx.arc(x,y,2.5,0,Math.PI*2);ctx.fill()});
+
+if(curveName&&smooth.length>10){var lp=smooth[Math.round(smooth.length*.15)];var lx=mx(lp.current),ly=my(lp.time);
+ctx.fillStyle="#E84C3D";ctx.font="bold 11px 'JetBrains Mono',monospace";ctx.textAlign="left";ctx.fillText(curveName,lx+8,ly-8)}
+},[dataPoints,dims,curveName]);
+
+return h("div",{ref:containerRef,style:{flex:1,position:"relative"}},h("canvas",{ref:canvasRef,style:{width:"100%",height:"100%"}}));
+}
+
+// ─── Main App ────────────────────────────────────────────────
+function App(){
+var step_=useState(0),step=step_[0],setStep=step_[1];
+var img_=useState(null),image=img_[0],setImage=img_[1];
+var cp_=useState([]),calPoints=cp_[0],setCalPoints=cp_[1];
+var cv_=useState([null,null,null,null]),calValues=cv_[0],setCalValues=cv_[1];
+var tp_=useState([]),tracePoints=tp_[0],setTracePoints=tp_[1];
+var cn_=useState(""),curveName=cn_[0],setCurveName=cn_[1];
+var mf_=useState(""),manufacturer=mf_[0],setManufacturer=mf_[1];
+var md_=useState(""),model=md_[0],setModel=md_[1];
+var fileRef=useRef(null);
+
+var getDataPoints=useCallback(function(){
+if(calPoints.length<4||calValues.some(function(v){return v===null||v===0}))return[];
+var cx1=calPoints[0],cx2=calPoints[1],cy1=calPoints[2],cy2=calPoints[3];
+var vx1=calValues[0],vx2=calValues[1],vy1=calValues[2],vy2=calValues[3];
+return tracePoints.map(function(p){
+var logI=Math.log10(vx1)+((p.px-cx1.px)/(cx2.px-cx1.px))*(Math.log10(vx2)-Math.log10(vx1));
+var logT=Math.log10(vy1)+((p.py-cy1.py)/(cy2.py-cy1.py))*(Math.log10(vy2)-Math.log10(vy1));
+return{current:Math.pow(10,logI),time:Math.pow(10,logT)}
+}).filter(function(p){return p.current>0&&p.time>0&&isFinite(p.current)&&isFinite(p.time)});
+},[calPoints,calValues,tracePoints]);
+
+function handleFile(file){
+if(!file||!file.type.startsWith("image/"))return;
+var reader=new FileReader();reader.onload=function(e){setImage(e.target.result);setStep(1)};reader.readAsDataURL(file);
+}
+
+function exportCSV(){
+var pts=getDataPoints().slice().sort(function(a,b){return a.current-b.current});
+var csv="Current_A,Time_s\n";pts.forEach(function(p){csv+=p.current.toFixed(4)+","+p.time.toFixed(6)+"\n"});
+var blob=new Blob([csv],{type:"text/csv"});var url=URL.createObjectURL(blob);
+var a=document.createElement("a");a.href=url;a.download=(curveName||"tcc_curve").replace(/\s+/g,"_")+".csv";a.click();URL.revokeObjectURL(url);
+}
+
+function exportJSON(){
+var pts=getDataPoints().slice().sort(function(a,b){return a.current-b.current});
+var data={name:curveName||"Unnamed Curve",manufacturer:manufacturer||undefined,model:model||undefined,category:"imported",
+points:pts.map(function(p){return{current:+p.current.toFixed(4),time:+p.time.toFixed(6)}}),exportedAt:new Date().toISOString()};
+var blob=new Blob([JSON.stringify(data,null,2)],{type:"application/json"});var url=URL.createObjectURL(blob);
+var a=document.createElement("a");a.href=url;a.download=(curveName||"tcc_curve").replace(/\s+/g,"_")+".json";a.click();URL.revokeObjectURL(url);
+}
+
+function canProceed(){
+if(step===0)return!!image;
+if(step===1)return calPoints.length===4&&calValues.every(function(v){return v!==null&&v>0});
+if(step===2)return tracePoints.length>=3;
+return true;
+}
+
+var dataPoints=step>=2?getDataPoints():[];
+
+// ─── Build UI ────────────────────────────────────────────
+var panelContent=[];
+
+// STEP 0: Upload
+if(step===0){
+panelContent.push(
+h("div",{key:"drop",style:SS.dropZone,onDrop:function(e){e.preventDefault();handleFile(e.dataTransfer.files[0])},onDragOver:function(e){e.preventDefault()},onClick:function(){fileRef.current&&fileRef.current.click()}},
+h("svg",{width:"40",height:"40",viewBox:"0 0 40 40",fill:"none",style:{marginBottom:12,opacity:.4},dangerouslySetInnerHTML:{__html:'<path d="M12 26 L20 18 L28 26" stroke="#E84C3D" stroke-width="2" fill="none"/><line x1="20" y1="18" x2="20" y2="34" stroke="#E84C3D" stroke-width="2"/><path d="M10 20 A10 10 0 0 1 30 20" stroke="rgba(255,255,255,.3)" stroke-width="1.5" fill="none"/>'}}),
+h("p",{style:{color:"rgba(255,255,255,.5)",fontSize:12,marginBottom:6}},"Drop image here or click to browse"),
+h("p",{style:{color:"rgba(255,255,255,.25)",fontSize:10}},"JPG, PNG, or PDF scan")),
+h("input",{key:"file",ref:fileRef,type:"file",accept:"image/*",style:{display:"none"},onChange:function(e){handleFile(e.target.files[0])}}),
+h("div",{key:"tip",style:SS.tipBox},
+h("div",{style:SS.tipTitle},"TIPS FOR BEST RESULTS"),
+h("p",{style:SS.tipText},"Use a clear, straight-on photo. Crop to show just the TCC chart area. The curve lines should be distinct from the grid."))
+);
+}
+
+// STEP 1: Calibrate
+if(step===1){
+panelContent.push(h("div",{key:"t",style:SS.sectionTitle},"AXIS CALIBRATION"));
+panelContent.push(h("p",{key:"h",style:SS.hint},"Click on the image at known axis positions, then enter the value at that point."));
+CAL_LABELS.forEach(function(label,i){
+var rowChildren=[
+h("div",{key:"dot",style:{width:22,height:22,borderRadius:"50%",display:"flex",alignItems:"center",justifyContent:"center",fontSize:10,fontWeight:700,color:"#fff",flexShrink:0,marginTop:2,background:calPoints.length>i?CAL_COLORS[i]:"rgba(255,255,255,.1)"}},calPoints.length>i?"\u2713":i+1),
+h("div",{key:"content",style:{flex:1}},
+h("div",{style:{fontSize:10,color:"rgba(255,255,255,.5)",marginBottom:4,letterSpacing:.5}},label),
+calPoints.length>i?h("input",{type:"number",placeholder:"Enter value...",value:calValues[i]!=null?calValues[i]:"",style:SS.calInput,onChange:function(idx){return function(e){var v=calValues.slice();v[idx]=parseFloat(e.target.value)||null;setCalValues(v)}}(i)}):null)
+];
+if(calPoints.length>i)rowChildren.push(h("button",{key:"rm",style:{background:"none",border:"none",color:"rgba(255,255,255,.3)",cursor:"pointer",fontSize:12,padding:"2px 4px",marginTop:2},onClick:function(idx){return function(){setCalPoints(calPoints.filter(function(_,j){return j!==idx}));var v=calValues.slice();v[idx]=null;setCalValues(v)}}(i)},"\u2715"));
+panelContent.push(h("div",{key:"cal"+i,style:SS.calRow},rowChildren));
+});
+if(calPoints.length>=4)panelContent.push(h("div",{key:"verify",style:SS.tipBox},h("div",{style:SS.tipTitle},"VERIFY"),h("p",{style:SS.tipText},"Make sure X\u2081 is to the LEFT of X\u2082 and Y\u2081 is ABOVE Y\u2082 on the image (since time increases upward on TCC charts but the top of your image may show high time values).")));
+}
+
+// STEP 2: Trace
+if(step===2){
+panelContent.push(h("div",{key:"t",style:SS.sectionTitle},"TRACE POINTS"));
+panelContent.push(h("p",{key:"h",style:SS.hint},"Click along the curve from left to right. Place more points where the curve bends sharply. Click a point on the image to remove it."));
+panelContent.push(h("div",{key:"cnt",style:SS.pointCount},
+h("span",{style:{fontSize:28,fontWeight:700,color:"#E84C3D",fontFamily:"'Oxanium',sans-serif"}},tracePoints.length),
+h("span",{style:{fontSize:10,color:"rgba(255,255,255,.35)"}},"POINTS PLACED")));
+
+if(tracePoints.length>0){
+var rows=tracePoints.map(function(p,i){
+var dp=dataPoints[i];
+return h("div",{key:i,style:SS.pointRow},
+h("span",{style:{color:"rgba(255,255,255,.3)",width:20,fontSize:10}},"#"+(i+1)),
+dp?[
+h("span",{key:"i",style:{color:"#E84C3D",fontSize:11}},dp.current>=1e3?(dp.current/1e3).toFixed(1)+"kA":dp.current.toFixed(1)+"A"),
+h("span",{key:"s",style:{color:"rgba(255,255,255,.2)"}},"|"),
+h("span",{key:"t",style:{color:"#F39C12",fontSize:11}},dp.time>=1?dp.time.toFixed(2)+"s":(dp.time*1e3).toFixed(1)+"ms")
+]:h("span",{style:{color:"rgba(255,255,255,.2)",fontSize:10}},"calibrating..."));
+});
+panelContent.push(h("div",{key:"list",style:SS.pointList},rows));
+panelContent.push(h("button",{key:"clear",style:SS.clearBtn,onClick:function(){setTracePoints([])}},"CLEAR ALL POINTS"));
+}
+}
+
+// STEP 3: Export
+if(step===3){
+panelContent.push(h("div",{key:"t1",style:SS.sectionTitle},"CURVE DETAILS"));
+panelContent.push(h("div",{key:"f1",style:{marginBottom:12}},h("label",{style:SS.formLabel},"Curve Name"),h("input",{type:"text",placeholder:"e.g. GE IAC-51 TD5",value:curveName,style:SS.formInput,onChange:function(e){setCurveName(e.target.value)}})));
+panelContent.push(h("div",{key:"f2",style:{marginBottom:12}},h("label",{style:SS.formLabel},"Manufacturer"),h("input",{type:"text",placeholder:"e.g. General Electric",value:manufacturer,style:SS.formInput,onChange:function(e){setManufacturer(e.target.value)}})));
+panelContent.push(h("div",{key:"f3",style:{marginBottom:12}},h("label",{style:SS.formLabel},"Model / Catalog #"),h("input",{type:"text",placeholder:"e.g. 12IAC51B",value:model,style:SS.formInput,onChange:function(e){setModel(e.target.value)}})));
+
+panelContent.push(h("div",{key:"stats",style:{display:"flex",gap:8,marginBottom:20}},
+h("div",{style:SS.stat},h("div",{style:SS.statVal},dataPoints.length),h("div",{style:SS.statLbl},"DATA POINTS")),
+h("div",{style:SS.stat},h("div",{style:SS.statVal},dataPoints.length>0?Math.min.apply(null,dataPoints.map(function(p){return p.current})).toFixed(1):"\u2013"),h("div",{style:SS.statLbl},"MIN AMPS")),
+h("div",{style:SS.stat},h("div",{style:SS.statVal},dataPoints.length>0?Math.max.apply(null,dataPoints.map(function(p){return p.current})).toFixed(0):"\u2013"),h("div",{style:SS.statLbl},"MAX AMPS"))
+));
+
+panelContent.push(h("div",{key:"t2",style:SS.sectionTitle},"EXPORT"));
+panelContent.push(h("button",{key:"csv",style:SS.exportBtn,onClick:exportCSV},h("span",{style:{fontSize:14}},"\uD83D\uDCC4")," DOWNLOAD CSV"));
+panelContent.push(h("button",{key:"json",style:{...SS.exportBtn,background:"rgba(52,152,219,.12)",borderColor:"rgba(52,152,219,.3)",color:"#3498DB",marginTop:8},onClick:exportJSON},h("span",{style:{fontSize:14}},"\uD83D\uDCE6")," DOWNLOAD JSON"));
+
+panelContent.push(h("div",{key:"tip",style:{...SS.tipBox,marginTop:16}},h("div",{style:SS.tipTitle},"USING YOUR EXPORT"),h("p",{style:SS.tipText},"Upload the CSV or JSON file into the TCC Coordinator tool to plot this curve alongside your other protective devices.")));
+}
+
+return h("div",{style:SS.app},
+// Header
+h("div",{style:SS.header},
+h("div",{style:{display:"flex",alignItems:"center",gap:12}},
+h("div",{style:SS.logoMark,dangerouslySetInnerHTML:{__html:'<svg width="28" height="28" viewBox="0 0 28 28" fill="none"><rect x="4" y="6" width="20" height="16" rx="2" stroke="#E84C3D" stroke-width="2" fill="none"/><path d="M7 18 L12 12 L16 15 L21 9" stroke="#F39C12" stroke-width="1.5" fill="none"/><circle cx="12" cy="12" r="1.5" fill="#2ECC71"/><circle cx="16" cy="15" r="1.5" fill="#2ECC71"/><circle cx="21" cy="9" r="1.5" fill="#2ECC71"/></svg>'}}),
+h("div",null,
+h("div",{style:SS.headerTitle},"TCC CURVE DIGITIZER"),
+h("div",{style:SS.headerSub},"Extract curves from device manuals")))),
+
+// Steps
+h("div",{style:SS.stepBar},STEPS.map(function(s,i){
+return h("div",{key:s,style:{display:"flex",alignItems:"center",gap:8}},
+h("div",{style:{...SS.stepDot,background:i<step?"#2ECC71":i===step?"#E84C3D":"rgba(255,255,255,.1)",color:i<=step?"#fff":"rgba(255,255,255,.3)"}},i<step?"\u2713":i+1),
+h("span",{style:{...SS.stepLabel,color:i===step?"#E0E0E0":"rgba(255,255,255,.3)"}},s),
+i<STEPS.length-1?h("div",{style:SS.stepLine}):null)
+})),
+h("div",{style:SS.stepDescS},STEP_DESC[step]),
+
+// Main
+h("div",{style:SS.main},
+step===3?h(PreviewChart,{dataPoints:dataPoints,curveName:curveName}):h(ImageWorkspace,{image:image,step:step,calPoints:calPoints,setCalPoints:setCalPoints,tracePoints:tracePoints,setTracePoints:setTracePoints}),
+h("div",{style:SS.panel},panelContent)),
+
+// Footer nav
+h("div",{style:SS.footer},
+h("button",{style:{...SS.navBtn,opacity:step===0?.3:1},disabled:step===0,onClick:function(){setStep(Math.max(0,step-1))}},"\u25C2 BACK"),
+h("div",{style:{fontSize:9,color:"rgba(255,255,255,.2)",letterSpacing:1.5}},"INDUSTRIAL PROTECTION TOOLS"),
+h("button",{style:{...SS.navBtn,...SS.navPri,opacity:canProceed()?1:.3},disabled:!canProceed(),onClick:function(){setStep(Math.min(3,step+1))}},step===3?"DONE \u2713":"NEXT \u25B8"))
+);
+}
+
+// ─── Styles ──────────────────────────────────────────────────
+var SS={
+app:{width:"100%",height:"100vh",display:"flex",flexDirection:"column",background:"#0A0E14",color:"#E0E0E0",fontFamily:"'JetBrains Mono','SF Mono',monospace",overflow:"hidden"},
+header:{display:"flex",alignItems:"center",justifyContent:"space-between",padding:"12px 20px",borderBottom:"1px solid rgba(255,255,255,.08)",background:"linear-gradient(180deg,#0F1520 0%,#0A0E14 100%)",flexShrink:0},
+logoMark:{width:40,height:40,display:"flex",alignItems:"center",justifyContent:"center",border:"1px solid rgba(232,76,61,.3)",borderRadius:6,background:"rgba(232,76,61,.06)"},
+headerTitle:{fontSize:15,fontWeight:700,letterSpacing:2,fontFamily:"'Oxanium',sans-serif",color:"#F0F0F0"},
+headerSub:{fontSize:10,letterSpacing:1.5,color:"rgba(255,255,255,.35)",marginTop:2},
+stepBar:{display:"flex",alignItems:"center",justifyContent:"center",gap:4,padding:"12px 20px",borderBottom:"1px solid rgba(255,255,255,.06)",flexShrink:0},
+stepDot:{width:22,height:22,borderRadius:"50%",display:"flex",alignItems:"center",justifyContent:"center",fontSize:10,fontWeight:700,fontFamily:"'Oxanium',sans-serif"},
+stepLabel:{fontSize:10,letterSpacing:1.5,fontWeight:600},
+stepLine:{width:32,height:1,background:"rgba(255,255,255,.1)",margin:"0 4px"},
+stepDescS:{textAlign:"center",padding:"8px 20px",fontSize:11,color:"rgba(255,255,255,.35)",borderBottom:"1px solid rgba(255,255,255,.04)",flexShrink:0},
+main:{display:"flex",flex:1,overflow:"hidden"},
+workspace:{flex:1,position:"relative",overflow:"hidden",cursor:"crosshair",background:"repeating-conic-gradient(rgba(255,255,255,.02) 0% 25%, transparent 0% 50%) 50%/20px 20px"},
+badge:{position:"absolute",bottom:12,left:"50%",transform:"translateX(-50%)",background:"rgba(10,14,20,.9)",border:"1px solid rgba(255,255,255,.12)",borderRadius:6,padding:"6px 16px",fontSize:10,color:"rgba(255,255,255,.5)",whiteSpace:"nowrap",letterSpacing:.5},
+panel:{width:300,flexShrink:0,borderLeft:"1px solid rgba(255,255,255,.08)",background:"#0C1018",padding:16,overflowY:"auto"},
+dropZone:{border:"2px dashed rgba(255,255,255,.12)",borderRadius:8,padding:"32px 16px",textAlign:"center",cursor:"pointer"},
+tipBox:{marginTop:16,padding:12,borderRadius:6,background:"rgba(255,255,255,.03)",border:"1px solid rgba(255,255,255,.06)"},
+tipTitle:{fontSize:9,fontWeight:700,letterSpacing:2,color:"rgba(255,255,255,.3)",marginBottom:6},
+tipText:{fontSize:11,color:"rgba(255,255,255,.4)",lineHeight:1.5},
+sectionTitle:{fontSize:11,fontWeight:700,letterSpacing:2,color:"rgba(255,255,255,.4)",marginBottom:12,paddingBottom:8,borderBottom:"1px solid rgba(255,255,255,.06)"},
+hint:{fontSize:10,color:"rgba(255,255,255,.3)",lineHeight:1.5,marginBottom:16},
+calRow:{display:"flex",alignItems:"flex-start",gap:10,marginBottom:12,padding:10,borderRadius:6,background:"rgba(255,255,255,.02)",border:"1px solid rgba(255,255,255,.05)"},
+calInput:{width:"100%",background:"rgba(255,255,255,.06)",border:"1px solid rgba(255,255,255,.12)",borderRadius:3,color:"#E0E0E0",padding:"5px 8px",fontSize:12,fontFamily:"'JetBrains Mono',monospace",outline:"none"},
+pointCount:{display:"flex",flexDirection:"column",alignItems:"center",gap:4,padding:16,borderRadius:6,background:"rgba(232,76,61,.05)",border:"1px solid rgba(232,76,61,.15)",marginBottom:12},
+pointList:{maxHeight:200,overflowY:"auto",marginBottom:12,borderRadius:6,border:"1px solid rgba(255,255,255,.06)"},
+pointRow:{display:"flex",alignItems:"center",gap:8,padding:"6px 10px",borderBottom:"1px solid rgba(255,255,255,.04)"},
+clearBtn:{width:"100%",padding:"8px 0",borderRadius:4,background:"rgba(255,255,255,.04)",border:"1px solid rgba(255,255,255,.08)",color:"rgba(255,255,255,.4)",fontSize:10,letterSpacing:1.5,cursor:"pointer",fontFamily:"'JetBrains Mono',monospace"},
+formLabel:{display:"block",fontSize:10,color:"rgba(255,255,255,.4)",letterSpacing:.5,marginBottom:4},
+formInput:{width:"100%",background:"rgba(255,255,255,.06)",border:"1px solid rgba(255,255,255,.1)",borderRadius:4,color:"#E0E0E0",padding:"8px 10px",fontSize:12,fontFamily:"'JetBrains Mono',monospace",outline:"none"},
+stat:{flex:1,textAlign:"center",padding:10,borderRadius:6,background:"rgba(255,255,255,.03)",border:"1px solid rgba(255,255,255,.06)"},
+statVal:{fontSize:16,fontWeight:700,color:"#E84C3D",fontFamily:"'Oxanium',sans-serif"},
+statLbl:{fontSize:8,letterSpacing:1.5,color:"rgba(255,255,255,.3)",marginTop:4},
+exportBtn:{width:"100%",padding:"10px 0",borderRadius:4,background:"rgba(232,76,61,.1)",border:"1px solid rgba(232,76,61,.3)",color:"#E84C3D",fontSize:11,fontWeight:700,letterSpacing:1.5,cursor:"pointer",fontFamily:"'Oxanium',sans-serif",display:"flex",alignItems:"center",justifyContent:"center",gap:8},
+footer:{display:"flex",alignItems:"center",justifyContent:"space-between",padding:"10px 20px",borderTop:"1px solid rgba(255,255,255,.06)",flexShrink:0},
+navBtn:{padding:"8px 20px",borderRadius:4,background:"rgba(255,255,255,.06)",border:"1px solid rgba(255,255,255,.1)",color:"rgba(255,255,255,.5)",fontSize:11,letterSpacing:1.5,cursor:"pointer",fontFamily:"'Oxanium',sans-serif",fontWeight:600},
+navPri:{background:"rgba(232,76,61,.15)",borderColor:"rgba(232,76,61,.4)",color:"#E84C3D"},
+};
+
+ReactDOM.createRoot(document.getElementById("root")).render(h(App));
+</script>
+</body>
+</html>
